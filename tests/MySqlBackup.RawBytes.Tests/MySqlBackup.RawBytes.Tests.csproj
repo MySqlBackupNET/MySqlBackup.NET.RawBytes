@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFrameworks>net8.0;net48</TargetFrameworks>
+    <AssemblyName>MySqlBackup.RawBytes.Tests</AssemblyName>
+    <RollForward>Major</RollForward>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/MySqlBackup.RawBytes/MySqlBackup.RawBytes.csproj" />
+  </ItemGroup>
+</Project>

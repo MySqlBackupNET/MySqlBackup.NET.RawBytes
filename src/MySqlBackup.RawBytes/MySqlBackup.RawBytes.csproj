@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks>netstandard2.0;net48;net8.0</TargetFrameworks>
+    <AssemblyName>MySqlBackup.RawBytes</AssemblyName>
+    <RootNamespace>MySqlBackup.RawBytes</RootNamespace>
+    <Version>0.1.0</Version>
+    <Description>Dependency-free MySQL protocol backup and restore with raw row bytes.</Description>
+    <PackageLicenseExpression>Unlicense</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <InternalsVisibleTo Include="MySqlBackup.RawBytes.Tests" />
+  </ItemGroup>
+</Project>
