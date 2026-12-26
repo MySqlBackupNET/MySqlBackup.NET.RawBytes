@@ -6,7 +6,7 @@ It speaks the MySQL wire protocol directly. Exported row values stay as bytes: n
 
 ## Origin & Why This Project Exists
 
-This project was sparked directly by a discovery during the **[July 4, 2025 MySqlBackup.NET Performance Benchmark](https://github.com/MySqlBackupNET/MySqlBackup.Net/wiki/Performance-Benchmark-(MySqlBackup.NET,-MySqlDump,-MySQL.EXE))**.
+This project was sparked directly by a discovery during the **[July 4, 2025 MySqlBackup.NET Performance Benchmark](https://github.com/MySqlBackupNET/MySqlBackup.Net/wiki/Benchmark-2025%E2%80%90Dec)**.
 
 In that benchmark, adding parallel export processing to `MySqlBackup.NET` v2.6 significantly narrowed the gap with native `mysqldump.exe`, yet `MySqlBackup.NET` on `.NET Framework 4.8` remained slower than `mysqldump.exe`. Analyzing the bottleneck revealed why:
 
@@ -22,6 +22,8 @@ That observation led to the core idea recorded in the July 2025 report:
 ### Significance (December 2026 Benchmark Proof)
 
 Tested on the exact same 400,000-row, 46-column all-data-types InnoDB database (`db1`, ~567-670 MB `.sql`, MySQL 8.0.34 on RAM Disk, Intel Core i7-4770S, Middle 3 of 5 runs):
+
+Report [2026-Dec-MySqlBackup.NET Benchmark](https://github.com/MySqlBackupNET/MySqlBackup.Net/wiki/Performance-Benchmark-(MySqlBackup.NET,-MySqlDump,-MySQL.EXE))
 
 | Tool / Runtime | Middle 3 Avg | Throughput | vs `mysqldump.exe` |
 |---|---:|---:|---:|
