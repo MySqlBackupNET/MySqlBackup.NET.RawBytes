@@ -98,6 +98,6 @@ Prevent schema changes during export. The default snapshot requires InnoDB; quie
 
 ## License
 
-[The Unlicense](UNLICENSE) - public domain.
+[TheUnlicense](https://github.com/MySqlBackupNET/MySqlBackup.NET.RawBytes/blob/main/LICENSE) - public domain.
 
 You're welcome.
