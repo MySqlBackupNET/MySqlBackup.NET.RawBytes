@@ -1,8 +1,40 @@
 # MySqlBackup.NET.RawBytes
 
-A dependency-free C# library for MySQL backup and restore, built as a new foundation for the successor to MySqlBackup.NET.
+A dependency-free C# library for MySQL backup and restore, built as a new foundation for the successor to [MySqlBackup.NET](https://github.com/MySqlBackupNET/MySqlBackup.Net).
 
 It speaks the MySQL wire protocol directly. Exported row values stay as bytes: numbers pass through unchanged, text is escaped, and binary values become SQL hex literals. No ADO.NET driver, `DataTable`, or per-cell `DateTime`/decimal/string conversion.
+
+## Origin & Why This Project Exists
+
+This project was sparked directly by a discovery during the **[July 4, 2025 MySqlBackup.NET Performance Benchmark](https://github.com/MySqlBackupNET/MySqlBackup.Net/wiki/Performance-Benchmark-(MySqlBackup.NET,-MySqlDump,-MySQL.EXE))**.
+
+In that benchmark, adding parallel export processing to `MySqlBackup.NET` v2.6 significantly narrowed the gap with native `mysqldump.exe`, yet `MySqlBackup.NET` on `.NET Framework 4.8` remained slower than `mysqldump.exe`. Analyzing the bottleneck revealed why:
+
+1. **The ADO.NET double-conversion tax:** MySQL already sends text-protocol row values over the wire as UTF-8 bytes (for example, `12345.67` or `2025-07-04 12:00:00`). An ADO.NET driver parses those bytes into intermediate `.NET` objects (`decimal`, `DateTime`, `string`, `byte[]`), allocating millions of short-lived objects and pressuring the GC.
+2. **Converting right back to SQL text:** `MySqlBackup.NET` then had to format those `.NET` objects *back* into UTF-8 SQL literal strings to write the `.sql` dump file.
+
+That observation led to the core idea recorded in the July 2025 report:
+
+> *Bypass the intermediate `.NET` object conversion stage entirely. By referencing MySQL column metadata directly from the wire protocol, manipulate raw row bytes straight into SQL literals without ADO.NET or per-cell object allocations.*
+
+`MySqlBackup.NET.RawBytes` is the realization of that idea.
+
+### Significance (December 2026 Benchmark Proof)
+
+Tested on the exact same 400,000-row, 46-column all-data-types InnoDB database (`db1`, ~567-670 MB `.sql`, MySQL 8.0.34 on RAM Disk, Intel Core i7-4770S, Middle 3 of 5 runs):
+
+| Tool / Runtime | Middle 3 Avg | Throughput | vs `mysqldump.exe` |
+|---|---:|---:|---:|
+| **`MySqlBackup.NET.RawBytes` (.NET 10.0)** | **3.054 s** | **219.33 MB/s** | **3.13x faster** |
+| **`MySqlBackup.NET.RawBytes` (.NET Framework 4.8)** | **3.286 s** | **203.83 MB/s** | **2.91x faster** |
+| `MySqlBackup.NET` v2.7.1 (.NET 10.0) | 7.708 s | 73.76 MB/s | 1.24x faster |
+| `mysqldump.exe` 8.0.34 | 9.571 s | 59.24 MB/s | 1.00x (baseline) |
+| `MySqlBackup.NET` v2.7.1 (.NET Framework 4.8, Parallel) | 12.100 s | 46.98 MB/s | 1.26x slower |
+| `MySqlBackup.NET` v2.7.1 (.NET Framework 4.8, Single Thread) | 17.540 s | 32.41 MB/s | 1.83x slower |
+
+- **~3x faster than native `mysqldump.exe`** in pure managed C#, with zero native dependencies.
+- **5.34x faster than `MySqlBackup.NET` v2.7.1 Single Thread on `.NET Framework 4.8`**, bringing `.NET Framework 4.8` (`3.286 s`) nearly level with `.NET 10.0` (`3.054 s`) by eliminating per-cell GC allocations.
+- **100% verified data integrity:** Restoring a `RawBytes` dump into a clean database produced a `46 / 46` column byte-for-byte match and identical `CHECKSUM TABLE` hashes across all 400,000 rows (18.4 million cells, including `blob`, `json`, `bit`, `decimal`, `datetime`, and all spatial `geometry` types).
 
 ## Features
 
@@ -64,4 +96,4 @@ Prevent schema changes during export. The default snapshot requires InnoDB; quie
 
 ## License
 
-[The Unlicense](UNLICENSE) — public domain.
+[The Unlicense](UNLICENSE) - public domain.
