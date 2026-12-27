@@ -25,15 +25,19 @@ Corrections to some examples in the original documents:
 
 `TCP / TLS -> PacketIO reusable byte[] -> validated row offsets/lengths -> SQL encoding -> BufferedSink -> caller Stream`
 
-`PacketIO` validates packet sequence numbers, handles short reads, and reassembles logical messages across the 16,777,215-byte protocol boundary. Capacity grows only when a larger message arrives. No temporary row payload array is allocated and copied on every read. Length-encoded values are checked against the actual message length before output.
+`PacketIO` validates packet sequence numbers, handles short reads, and reassembles logical messages across the 16,777,215-byte protocol boundary. A 256 KB read-ahead buffer serves many small packets per socket read; large payloads bypass it. Capacity grows only when a larger message arrives. No temporary row payload array is allocated and copied on every read. Length-encoded values are checked against the actual message length before output.
 
-An export buffers one logical row, column metadata, schema definitions, an 8 KB encoding scratch buffer, and a 64 KB output buffer. It does not buffer a table or INSERT batch. Exact encoded row size is calculated before emitting a batch. Rows larger than `MaxInsertBytes` fail explicitly; callers must choose a larger limit and a suitable server `max_allowed_packet`.
+An export buffers one logical row, column metadata, schema definitions, the 256 KB read-ahead buffer, an 8 KB encoding scratch buffer, and a 128 KB output buffer. It does not buffer a table or INSERT batch. A row whose worst-case encoding fits both the output buffer and the remaining INSERT budget is encoded directly in one pass. Otherwise its exact encoded size is calculated first, so batch boundaries do not depend on which path is used. Rows larger than `MaxInsertBytes` fail explicitly; callers must choose a larger limit and a suitable server `max_allowed_packet`.
 
-The largest row remains allocated on its connection for reuse. Restore holds one statement, then constructs a COM_QUERY payload; it may temporarily hold multiple statement-sized arrays while growing. Both paths have explicit limits. This is bounded streaming, not constant memory independent of row size or an allocation-free entire application. Metadata and commands legitimately use strings and objects.
+The largest row remains allocated on its connection for reuse. Restore scans the next statement while the server executes the current INSERT/REPLACE. It never sends a statement before the previous one has succeeded. If scanning fails meanwhile, the outstanding response is drained first, and any server error is attached as `Data["PendingStatementError"]`. Restore holds one statement plus its COM_QUERY payload, whose buffer is reused below about 4 MB; it may temporarily hold multiple statement-sized arrays while growing. Both paths have explicit limits. This is bounded streaming, not constant memory independent of row size or an allocation-free entire application. Metadata and commands legitimately use strings and objects.
+
+FLOAT columns are selected as `column+0e0`. The server's text form of FLOAT has only six significant digits, while the widened DOUBLE is exact and restores the identical FLOAT. Other numeric types are selected unchanged.
 
 Geometry uses the internal SRID plus WKB to emit `ST_GeomFromWKB`. MySQL 8 uses explicit longitude/latitude axis order to preserve the internal coordinates; SRID 0 and geographic SRID 4326 are tested. The value emitter also has a two-argument form for older servers, but full backup compatibility with those servers is not claimed.
 
 `MySqlConnection.Query` intentionally buffers results and accepts one result set; use it for metadata and small queries. `Execute` drains multiple results. The exporter uses the internal streaming row callback, not `Query` for table data.
+
+Encoding uses unsafe pointer code confined to `FastEncoding` and `BackupEngine.EncodeRow`, with SIMD on .NET 8+ and 8-byte word scanning elsewhere. Unit tests compare it with the scalar encoder on random rows and check the reserved bounds.
 
 ## Consistency and schema
 
@@ -41,6 +45,11 @@ Default data export starts a repeatable-read transaction with a consistent snaps
 
 The caller must prevent ALTER/DROP/RENAME/TRUNCATE and other schema changes throughout export. A transaction alone does not provide a schema snapshot. `BackupConsistency.None` is for an externally quiesced database; it does not acquire locks or promise consistency during writes.
 
+### Parallel export (opt-in)
+
+`BackupOptions.ParallelConnections` greater than 1, with `OpenConnection`, reads tables over that many extra connections. Workers fill blocks that contain only complete INSERT statements. The calling thread is the only writer of the output stream and the only caller of `TableCompleted`. All table definitions are written first; INSERTs of different tables then interleave in no fixed order, so two dumps of the same data need not be byte-identical. The block pool bounds memory at about three blocks per connection, each roughly 1 MB or the largest INSERT.
+
+To share one snapshot, the main connection takes `LOCK TABLES ... READ` on the exported tables, every worker starts its consistent snapshot, and the locks are released before any rows are read. The lock waits for open transactions that wrote to those tables and blocks new writes meanwhile, so it gives up after 10 seconds. It needs the LOCK TABLES privilege. Every worker must reach the same server, which is checked by `server_uuid`. A single table is never split, so one dominant table limits the gain. Restore still uses one connection.
 SHOW CREATE TABLE bytes are preserved without regex-based option stripping. Generated columns remain in DDL but are omitted from INSERT projections; invisible writable columns are included explicitly. Table defaults, comments, keys, and auto-increment state are retained.
 
 Schema export writes the source database's default charset/collation using `ALTER DATABASE` on the selected target. It does not CREATE DATABASE or change the selected database. Functions/procedures precede views; views follow the server's `VIEW_TABLE_USAGE` dependency graph; triggers and events follow table data. Original definers, routine SQL mode, and connection collation are retained. For each stored object, its recorded creation-time database charset/collation is applied, then the current source defaults are restored. Definition text received as UTF-8 is sent as UTF-8.
@@ -57,7 +66,7 @@ The scanner supports UTF-8 with or without BOM, single/double/backtick quoting, 
 
 The server remains the authority on executable comment version gates and SQL syntax. After control/DDL statements, the engine queries the active SQL mode so subsequent quoting follows the real session state. Result sets, including empty first fields, are drained completely.
 
-Restore stops on the first error. By default it also fails when a statement reports warnings, which may indicate coercion/truncation. `FailOnWarnings=false` is an explicit relaxation. A failed statement is never reported as successfully completed. Already executed DDL and committed INSERTs are not rolled back; restores are not atomic.
+Restore stops on the first error. By default it also fails when a statement reports warnings, which may indicate coercion/truncation. Pure syntax deprecations (codes 1287, 1681, 3719, 3778), which ordinary DDL such as TINYINT(1) or utf8mb3 triggers, are ignored. If the server cannot list every warning, the restore fails. `FailOnWarnings=false` is an explicit relaxation. A failed statement is never reported as successfully completed. Already executed DDL and committed INSERTs are not rolled back; restores are not atomic.
 
 The engines restore the listed session variables even when the dump has no footer. If transport, protocol, cancellation, or an output callback fails with unread data, the connection is closed rather than reused out of sync. Cleanup failures are attached to the original exception's `Data["SessionRestoreError"]`; the original failure is retained. A SQL ERR packet ends its command and ordinarily leaves the connection reusable.
 

@@ -47,15 +47,16 @@ namespace MySqlBackup.RawBytes
                 if (length < 5) throw new InvalidDataException("Invalid internal geometry value.");
                 return 2L * (length - 4) + 3 + GeometryPrefix.Length + Digits(Srid(b, start)) + 2 + (mysqlGeometry ? AxisOrder.Length : 0);
             }
-            long size = length + 2L;
-            for (int i = start; i < start + length; i++) if (Escape(b[i]) != 0) size++;
-            return size;
+            if (length == 0) return 2;
+            unsafe { fixed (byte* p = b) return length + 2L + FastEncoding.CountEscapes(p + start, length); }
         }
         static int Digits(uint n) { int result = 1; while (n >= 10) { n /= 10; result++; } return result; }
         static uint Srid(byte[] b, int s) { return (uint)(b[s] | b[s + 1] << 8 | b[s + 2] << 16 | b[s + 3] << 24); }
         internal static void Value(Stream output, byte[] b, int start, int length, ValueKind kind, byte[] scratch, bool mysqlGeometry = false)
         {
             if (length < 0) { output.Write(NullBytes, 0, NullBytes.Length); return; }
+            if (length > 1024 && (kind == ValueKind.Text || kind == ValueKind.Binary) && output is BufferedSink sink)
+            { FastEncoding.LargeCell(sink, b, start, length, kind == ValueKind.Binary); return; }
             if (kind == ValueKind.Numeric) { output.Write(b, start, length); return; }
             if (kind == ValueKind.Geometry)
             {
@@ -84,8 +85,8 @@ namespace MySqlBackup.RawBytes
         static readonly byte[] HexChars = Encoding.ASCII.GetBytes("0123456789ABCDEF");
         static readonly byte[] HexPrefix = Encoding.ASCII.GetBytes("X'");
         static readonly byte[] NullBytes = Encoding.ASCII.GetBytes("NULL");
-        static readonly byte[] GeometryPrefix = Encoding.ASCII.GetBytes("ST_GeomFromWKB(");
-        static readonly byte[] AxisOrder = Encoding.ASCII.GetBytes(",'axis-order=long-lat'");
+        internal static readonly byte[] GeometryPrefix = Encoding.ASCII.GetBytes("ST_GeomFromWKB(");
+        internal static readonly byte[] AxisOrder = Encoding.ASCII.GetBytes(",'axis-order=long-lat'");
         internal static void Hex(Stream output, byte[] b, int start, int length, byte[] scratch)
         {
             output.Write(HexPrefix, 0, HexPrefix.Length);

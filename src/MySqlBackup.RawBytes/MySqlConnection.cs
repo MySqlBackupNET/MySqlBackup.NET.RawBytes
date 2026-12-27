@@ -94,6 +94,8 @@ namespace MySqlBackup.RawBytes
             {
                 if ((caps & Ssl) == 0) throw new AuthenticationException("Server does not support TLS.");
                 flags |= Ssl;
+                // Plaintext received past the greeting must never be treated as post-TLS data.
+                if (wire.HasBufferedInput) throw new InvalidDataException("Unexpected data before TLS negotiation.");
                 byte[] request = HandshakePrefix(flags, o.MaxPacketBytes);
                 wire.Write(request, 0, request.Length, default(CancellationToken));
                 string pin = o.ServerCertificateSha256?.Replace(":", "").ToUpperInvariant();
@@ -204,39 +206,69 @@ namespace MySqlBackup.RawBytes
         {
             if (!IsOpen) throw new InvalidOperationException("Connection is closed.");
             if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) throw new InvalidOperationException("Concurrent or reentrant commands are not supported.");
-            try
-            {
-                token.ThrowIfCancellationRequested();
-                if (count >= MaxPacketBytes) throw new InvalidDataException("Statement exceeds MaxPacketBytes.");
-                // Command allocations occur once per query, never once per exported row.
-                byte[] command = new byte[count + 1]; command[0] = 3; Buffer.BlockCopy(sql, 0, command, 1, count);
-                wire.Sequence = 0; wire.Write(command, 0, command.Length, token);
-                do
-                {
-                    wire.Read(token); MySqlServerException.Check(wire.Buffer, wire.Length);
-                    if (wire.Buffer[0] == 0) { ReadOk(); continue; }
-                    if (wire.Buffer[0] == 251) throw new NotSupportedException("LOCAL INFILE is not supported.");
-                    var r = new Cursor(wire.Buffer, wire.Length); ulong countCols = r.Len();
-                    if (countCols == 0 || countCols > 65535) throw new InvalidDataException("Invalid column count.");
-                    var cols = new MySqlColumn[(int)countCols];
-                    for (int i = 0; i < cols.Length; i++)
-                    { wire.Read(token); MySqlServerException.Check(wire.Buffer, wire.Length); cols[i] = MySqlColumn.Parse(wire.Buffer, wire.Length); }
-                    wire.Read(token); ReadEof(); columns?.Invoke(cols);
-                    var starts = new int[cols.Length]; var lengths = new int[cols.Length];
-                    while (true)
-                    {
-                        wire.Read(token); MySqlServerException.Check(wire.Buffer, wire.Length);
-                        if (wire.Buffer[0] == 254 && wire.Length < 9) { ReadEof(); break; }
-                        r = new Cursor(wire.Buffer, wire.Length);
-                        for (int i = 0; i < cols.Length; i++) lengths[i] = r.Cell(out starts[i]);
-                        if (r.Position != r.End) throw new InvalidDataException("Trailing row bytes.");
-                        row?.Invoke(wire.Buffer, starts, lengths);
-                    }
-                } while ((ServerStatus & MoreResults) != 0);
-            }
+            try { Send(sql, count, token); Receive(columns, row, token); }
             catch (MySqlServerException) { throw; } // ERR ends the command; the connection remains synchronized.
             catch { Dispose(); throw; } // Never reuse a connection with an unread response.
             finally { Volatile.Write(ref busy, 0); }
+        }
+
+        // Restore overlap: the connection stays busy between BeginCommand and EndCommand.
+        internal void BeginCommand(byte[] sql, int count, CancellationToken token)
+        {
+            if (!IsOpen) throw new InvalidOperationException("Connection is closed.");
+            if (Interlocked.CompareExchange(ref busy, 1, 0) != 0) throw new InvalidOperationException("Concurrent or reentrant commands are not supported.");
+            try { Send(sql, count, token); }
+            catch { Dispose(); Volatile.Write(ref busy, 0); throw; }
+        }
+        internal void EndCommand(CancellationToken token)
+        {
+            try { Receive(null, null, token); }
+            catch (MySqlServerException) { throw; }
+            catch { Dispose(); throw; }
+            finally { Volatile.Write(ref busy, 0); }
+        }
+
+        byte[] commandBuffer = new byte[4096];
+        void Send(byte[] sql, int count, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            if (count >= MaxPacketBytes) throw new InvalidDataException("Statement exceeds MaxPacketBytes.");
+            // Reused for ordinary statements; exceptional sizes are not retained.
+            byte[] command = commandBuffer;
+            if (command.Length < count + 1)
+            {
+                // Statements of similar size vary slightly; headroom avoids reallocating for each new maximum.
+                bool keep = count < 4 * 1024 * 1024;
+                command = new byte[keep ? count + 1 + count / 4 : count + 1];
+                if (keep) commandBuffer = command;
+            }
+            command[0] = 3; Buffer.BlockCopy(sql, 0, command, 1, count);
+            wire.Sequence = 0; wire.Write(command, 0, count + 1, token);
+        }
+        void Receive(Action<MySqlColumn[]> columns, Action<byte[], int[], int[]> row, CancellationToken token)
+        {
+            do
+            {
+                wire.Read(token); MySqlServerException.Check(wire.Buffer, wire.Length);
+                if (wire.Buffer[0] == 0) { ReadOk(); continue; }
+                if (wire.Buffer[0] == 251) throw new NotSupportedException("LOCAL INFILE is not supported.");
+                var r = new Cursor(wire.Buffer, wire.Length); ulong countCols = r.Len();
+                if (countCols == 0 || countCols > 65535) throw new InvalidDataException("Invalid column count.");
+                var cols = new MySqlColumn[(int)countCols];
+                for (int i = 0; i < cols.Length; i++)
+                { wire.Read(token); MySqlServerException.Check(wire.Buffer, wire.Length); cols[i] = MySqlColumn.Parse(wire.Buffer, wire.Length); }
+                wire.Read(token); ReadEof(); columns?.Invoke(cols);
+                var starts = new int[cols.Length]; var lengths = new int[cols.Length];
+                while (true)
+                {
+                    wire.Read(token); MySqlServerException.Check(wire.Buffer, wire.Length);
+                    if (wire.Buffer[0] == 254 && wire.Length < 9) { ReadEof(); break; }
+                    r = new Cursor(wire.Buffer, wire.Length);
+                    for (int i = 0; i < cols.Length; i++) lengths[i] = r.Cell(out starts[i]);
+                    if (r.Position != r.End) throw new InvalidDataException("Trailing row bytes.");
+                    row?.Invoke(wire.Buffer, starts, lengths);
+                }
+            } while ((ServerStatus & MoreResults) != 0);
         }
         void ReadOk()
         {

@@ -53,6 +53,14 @@ namespace MySqlBackup.RawBytes.Tests
                 Check.Equal(value, Encode(Encoding.ASCII.GetBytes(value), ValueKind.Numeric));
             });
             suite.Add("encoded byte sizes are exact", Sizes);
+            suite.Add("fast row encoder matches scalar encoder / random rows", FastRows);
+            suite.Add("large cells match scalar encoder across chunks", LargeCells);
+            suite.Add("packet read-ahead coalesces small packets", ReadAhead);
+            foreach (int chunk in new[] { 1, 7, 65536 })
+            {
+                int size = chunk;
+                suite.Add("SQL long values across buffer refills / reads of " + size, () => LongStatements(size));
+            }
             suite.Add("identifier escaping", () => Check.Equal("`a``世界`", SqlEncoding.Identifier("a`世界")));
             suite.Add("DDL schema normalization respects quotes/comments", () =>
                 Check.Equal("SELECT `x`, '`src`.x' /* `src`.x */ FROM `t`", SqlEncoding.Unqualify("SELECT `x`, '`src`.x' /* `src`.x */ FROM `src`.`t`", "src", false)));
@@ -129,6 +137,76 @@ namespace MySqlBackup.RawBytes.Tests
                         var m = new MemoryStream(); SqlEncoding.Value(m, b, 0, n, kind, new byte[128], axis);
                         Check.Equal(m.Length, SqlEncoding.Size(b, 0, n, kind, axis));
                     }
+        }
+        // Mixes escape-free runs with dense escapes so vector, word and byte paths all meet boundaries.
+        static byte[] Sample(Random random, int length)
+        {
+            byte[] special = { 0, 1, 7, 8, 9, 10, 13, 26, 31, 32, 39, 92, 127, 128, 167, 220, 255 };
+            var b = new byte[length]; int density = random.Next(4);
+            for (int i = 0; i < length; i++)
+                b[i] = density == 0 ? (byte)'a' : random.Next(density == 1 ? 40 : density == 2 ? 6 : 1) == 0 ? special[random.Next(special.Length)] : (byte)random.Next(256);
+            return b;
+        }
+        static void FastRows()
+        {
+            var random = new Random(20261227); var kinds = (ValueKind[])Enum.GetValues(typeof(ValueKind));
+            for (int round = 0; round < 20000; round++)
+            {
+                int columns = random.Next(1, 7); bool axis = random.Next(2) == 0; byte separator = (byte)(round % 3 == 0 ? 0 : round % 3 == 1 ? 32 : 10);
+                var starts = new int[columns]; var lengths = new int[columns]; var row = new ValueKind[columns];
+                var input = new MemoryStream(); var expected = new MemoryStream();
+                if (separator != 0) { expected.WriteByte(44); expected.WriteByte(separator); }
+                expected.WriteByte(40);
+                for (int i = 0; i < columns; i++)
+                {
+                    row[i] = kinds[random.Next(kinds.Length)];
+                    byte[] value = Sample(random, row[i] == ValueKind.Geometry ? random.Next(5, 90) : random.Next(0, 110));
+                    input.WriteByte(39); starts[i] = (int)input.Length; lengths[i] = random.Next(8) == 0 ? -1 : value.Length;
+                    if (lengths[i] >= 0) input.Write(value, 0, value.Length);
+                    if (i != 0) expected.WriteByte(44);
+                    SqlEncoding.Value(expected, value, 0, lengths[i], row[i], new byte[64], axis);
+                }
+                expected.WriteByte(41);
+                byte[] bytes = input.ToArray(); int last = columns - 1;
+                // Exactly the reservation made by BackupEngine; the guard bytes detect any overrun.
+                int bound = 2 * (starts[last] + Math.Max(0, lengths[last])) + columns * FastEncoding.Overhead + 8;
+                byte[] output = new byte[5 + bound + 32]; for (int i = 0; i < output.Length; i++) output[i] = 0xCC;
+                int end = BackupEngine.EncodeRow(output, 5, bytes, starts, lengths, row, separator, axis);
+                Check.True(end <= 5 + bound);
+                for (int i = 0; i < 5; i++) Check.Equal((byte)0xCC, output[i]);
+                for (int i = 5 + bound; i < output.Length; i++) Check.Equal((byte)0xCC, output[i]);
+                Check.Bytes(expected.ToArray(), output.Skip(5).Take(end - 5).ToArray());
+            }
+        }
+        static void LargeCells()
+        {
+            var random = new Random(4242);
+            foreach (int n in new[] { 1024, 1025, 16383, 16384, 16385, 131072, 400001 })
+                foreach (var kind in new[] { ValueKind.Text, ValueKind.Binary })
+                    for (int repeat = 0; repeat < 4; repeat++)
+                    {
+                        byte[] b = Sample(random, n + 3);
+                        var expected = new MemoryStream(); SqlEncoding.Value(expected, b, 3, n, kind, new byte[8192]);
+                        var actual = new MemoryStream(); var sink = new BufferedSink(actual);
+                        SqlEncoding.Value(sink, b, 3, n, kind, new byte[8192]); sink.Flush();
+                        Check.Bytes(expected.ToArray(), actual.ToArray()); Check.Equal(expected.Length, SqlEncoding.Size(b, 3, n, kind));
+                    }
+        }
+        static void ReadAhead()
+        {
+            var stream = new MemoryStream(); var writer = new PacketIO(stream, 1024 * 1024);
+            for (int i = 0; i < 20000; i++) writer.Write(new[] { (byte)i, (byte)(i >> 8) }, 0, 2, default(CancellationToken));
+            stream.Position = 0;
+            var input = new ShortReadStream(stream, int.MaxValue); var reader = new PacketIO(input, 1024 * 1024);
+            for (int i = 0; i < 20000; i++)
+            { reader.Read(default(CancellationToken)); Check.Equal(2, reader.Length); Check.Equal(i, reader.Buffer[0] | reader.Buffer[1] << 8); }
+            Check.True(!reader.HasBufferedInput); Check.True(input.Reads < 10, "Expected coalesced reads, got " + input.Reads);
+        }
+        static void LongStatements(int chunk)
+        {
+            string plain = new string('x', 70000), first = "INSERT INTO t VALUES (1,'" + plain + "\\'; -- # /* `" + plain + "'';')", second = "INSERT INTO t VALUES (" + new string('7', 70000) + ",\"a;'\")";
+            var result = Parse(first + ";\n" + second + ";\n", chunk);
+            Check.Equal(2, result.Count); Check.Equal(first, result[0]); Check.Equal(second, result[1]);
         }
         static List<string> Parse(string text, int chunk, SqlMode mode = null)
         {

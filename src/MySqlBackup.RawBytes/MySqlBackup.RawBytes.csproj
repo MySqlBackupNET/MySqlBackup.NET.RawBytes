@@ -4,6 +4,7 @@
     <AssemblyName>MySqlBackup.RawBytes</AssemblyName>
     <RootNamespace>MySqlBackup.RawBytes</RootNamespace>
     <Version>0.1.0</Version>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Description>Dependency-free MySQL protocol backup and restore with raw row bytes.</Description>
     <PackageLicenseExpression>Unlicense</PackageLicenseExpression>
     <PackageReadmeFile>README.md</PackageReadmeFile>
