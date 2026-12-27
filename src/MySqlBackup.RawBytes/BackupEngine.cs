@@ -23,6 +23,8 @@ namespace MySqlBackup.RawBytes
             if (!Enum.IsDefined(typeof(BackupConsistency), options.Consistency)) throw new ArgumentOutOfRangeException(nameof(options.Consistency));
             if (options.ParallelConnections < 1 || options.ParallelConnections > 64) throw new ArgumentOutOfRangeException(nameof(options.ParallelConnections));
             if (options.ParallelConnections > 1 && options.OpenConnection == null) throw new ArgumentException("Parallel export requires BackupOptions.OpenConnection.", nameof(options));
+            var selected = options.Tables == null ? null : new HashSet<string>(options.Tables, StringComparer.Ordinal);
+            if (selected != null && selected.Count == 0) throw new ArgumentException("BackupOptions.Tables is empty. Use null to export every table.", nameof(options));
             cancellationToken.ThrowIfCancellationRequested();
             if ((connection.ServerStatus & 1) != 0 || (connection.ServerStatus & 2) == 0)
                 throw new InvalidOperationException("Export requires an idle connection with autocommit enabled.");
@@ -38,15 +40,19 @@ namespace MySqlBackup.RawBytes
                 string databaseDefaults = "ALTER DATABASE CHARACTER SET " + SqlEncoding.Identifier(schema.Text(0, 0)) + " COLLATE " + SqlEncoding.Identifier(schema.Text(0, 1)) + ";\n";
                 var tableInfo = connection.Query("SELECT TABLE_NAME,TABLE_TYPE,ENGINE,DATA_LENGTH FROM information_schema.TABLES WHERE TABLE_SCHEMA=" + SqlEncoding.Literal(database) + " ORDER BY TABLE_NAME", cancellationToken);
                 var tables = new List<string>(); var sizes = new Dictionary<string, decimal>(); var views = new List<string>();
+                var missing = selected == null ? null : new HashSet<string>(selected, StringComparer.Ordinal);
                 foreach (var row in tableInfo.Rows)
                 {
                     string name = Decode(row[0]), type = Decode(row[1]), engine = Decode(row[2]);
+                    if (selected != null && !selected.Contains(name)) continue;
+                    missing?.Remove(name);
                     if (type == "VIEW") { if (options.Views && options.Schema) views.Add(name); continue; }
                     if (type != "BASE TABLE") throw new NotSupportedException("Unsupported schema object type: " + type);
                     if (options.Data && options.Consistency == BackupConsistency.InnoDbSnapshot && engine != "InnoDB")
                         throw new NotSupportedException("Consistent snapshot requires InnoDB; table " + name + " uses " + engine + ". Quiesce writes and select BackupConsistency.None if appropriate.");
                     tables.Add(name); sizes[name] = row[3] == null ? 0 : decimal.Parse(Decode(row[3]), System.Globalization.CultureInfo.InvariantCulture);
                 }
+                if (missing != null && missing.Count != 0) throw new InvalidOperationException("Table does not exist or is not visible: " + string.Join(", ", missing));
                 bool snapshot = options.Data && options.Consistency == BackupConsistency.InnoDbSnapshot;
                 if (options.Data && options.ParallelConnections > 1 && tables.Count > 1)
                 {
@@ -59,7 +65,7 @@ namespace MySqlBackup.RawBytes
                     connection.Execute("START TRANSACTION WITH CONSISTENT SNAPSHOT", cancellationToken); transaction = true;
                 }
                 // Preflight all requested object definitions before emitting anything.
-                var objects = options.Schema ? ReadObjects(database, options, views, cancellationToken) : new List<SchemaObject>();
+                var objects = options.Schema ? ReadObjects(database, options, views, selected, cancellationToken) : new List<SchemaObject>();
                 SqlEncoding.Text(output, "-- MySqlBackup.RawBytes\n" + SessionState.Header + "\n");
                 if (options.Schema) SqlEncoding.Text(output, databaseDefaults);
                 if (options.Schema && options.DropExisting)
@@ -205,7 +211,7 @@ namespace MySqlBackup.RawBytes
         {
             internal string Kind, Name, Ddl, Mode, Collation, DatabaseCollation, DatabaseCharset;
         }
-        List<SchemaObject> ReadObjects(string db, BackupOptions options, List<string> views, CancellationToken token)
+        List<SchemaObject> ReadObjects(string db, BackupOptions options, List<string> views, HashSet<string> selected, CancellationToken token)
         {
             var result = new List<SchemaObject>();
             // Use the server's dependency graph, not placeholder tables with guessed column types.
@@ -228,8 +234,8 @@ namespace MySqlBackup.RawBytes
             }
             if (options.Triggers)
             {
-                var triggers = connection.Query("SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=" + SqlEncoding.Literal(db) + " ORDER BY EVENT_OBJECT_TABLE,ACTION_TIMING,EVENT_MANIPULATION,ACTION_ORDER", token);
-                foreach (var row in triggers.Rows) result.Add(ReadObject(db, "TRIGGER", Decode(row[0]), token));
+                var triggers = connection.Query("SELECT TRIGGER_NAME,EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=" + SqlEncoding.Literal(db) + " ORDER BY EVENT_OBJECT_TABLE,ACTION_TIMING,EVENT_MANIPULATION,ACTION_ORDER", token);
+                foreach (var row in triggers.Rows) if (selected == null || selected.Contains(Decode(row[1]))) result.Add(ReadObject(db, "TRIGGER", Decode(row[0]), token));
             }
             if (options.Events)
             {

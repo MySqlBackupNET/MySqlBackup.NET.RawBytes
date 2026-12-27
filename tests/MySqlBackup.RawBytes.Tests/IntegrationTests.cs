@@ -17,6 +17,7 @@ namespace MySqlBackup.RawBytes.Tests
             suite.Add("live / raw bytes, schema objects, session state, gzip round trip", RoundTrip);
             suite.Add("live / split INSERTs obey exact byte limits", Batches);
             suite.Add("live / schema-only and data-only exports", PartialExports);
+            suite.Add("live / selected tables only", SelectedTables);
             suite.Add("live / multi-packet 17 MB BLOB round trip", LargeBlob);
             suite.Add("live / consistent snapshot while another connection writes", Snapshot);
             suite.Add("live / reject nontransactional tables by default", NonTransactional);
@@ -201,6 +202,34 @@ namespace MySqlBackup.RawBytes.Tests
                 Check.Equal("0", b.Query("SELECT COUNT(*) FROM t").Text(0, 0));
                 using (var dump = Dump(a, f.Source, new BackupOptions { Schema = false })) new RestoreEngine(b).Restore(dump);
                 Check.Equal("2", b.Query("SELECT COUNT(*) FROM t").Text(0, 0));
+            }
+        }
+        static void SelectedTables()
+        {
+            using (var f = new Fixture(false)) using (var a = f.OpenSource()) using (var b = f.OpenTarget())
+            {
+                a.Execute("CREATE TABLE log(id INT) ENGINE=InnoDB"); a.Execute("CREATE TABLE one(id INT PRIMARY KEY) ENGINE=InnoDB");
+                a.Execute("CREATE TABLE " + Id("two, `x") + "(id INT PRIMARY KEY, one_id INT, FOREIGN KEY(one_id) REFERENCES one(id)) ENGINE=InnoDB");
+                a.Execute("CREATE TABLE other(id INT) ENGINE=MyISAM"); // Not selected, so it must not block the snapshot.
+                a.Execute("INSERT INTO one VALUES (1),(2)"); a.Execute("INSERT INTO " + Id("two, `x") + " VALUES (1,2)");
+                a.Execute("CREATE TRIGGER one_trigger AFTER INSERT ON one FOR EACH ROW INSERT INTO log VALUES (1)");
+                a.Execute("CREATE TRIGGER log_trigger BEFORE INSERT ON log FOR EACH ROW SET NEW.id=5");
+                a.Execute("CREATE VIEW one_view AS SELECT * FROM one"); a.Execute("CREATE FUNCTION one_function() RETURNS INT DETERMINISTIC RETURN 1");
+                string tables = "SELECT GROUP_CONCAT(TABLE_NAME ORDER BY TABLE_NAME SEPARATOR '|') FROM information_schema.TABLES WHERE TABLE_SCHEMA=" + SqlEncoding.Literal(f.Target);
+                string triggers = "SELECT GROUP_CONCAT(TRIGGER_NAME) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=" + SqlEncoding.Literal(f.Target);
+                foreach (int parallel in new[] { 1, 2 })
+                {
+                    var options = new BackupOptions { Tables = new[] { "one", "two, `x" }, ParallelConnections = parallel, OpenConnection = f.OpenSource };
+                    using (var dump = Dump(a, f.Source, options)) new RestoreEngine(b).Restore(dump);
+                    Check.Equal("one|two, `x", b.Query(tables).Text(0, 0)); Check.Equal("one_trigger", b.Query(triggers).Text(0, 0));
+                    Check.Equal("2", b.Query("SELECT COUNT(*) FROM one").Text(0, 0)); Check.Equal("2", b.Query("SELECT one_id FROM " + Id("two, `x")).Text(0, 0));
+                    Check.Equal("1", b.Query("SELECT one_function()").Text(0, 0));
+                }
+                using (var dump = Dump(a, f.Source, new BackupOptions { Tables = new[] { "one", "one_view" } })) new RestoreEngine(b).Restore(dump);
+                Check.Equal("2", b.Query("SELECT COUNT(*) FROM one_view").Text(0, 0));
+                Check.True(Check.Throws<InvalidOperationException>(() => Dump(a, f.Source, new BackupOptions { Tables = new[] { "one", "absent" } })).Message.Contains("absent"));
+                Check.Throws<ArgumentException>(() => Dump(a, f.Source, new BackupOptions { Tables = new string[0] }));
+                Check.True(a.IsOpen);
             }
         }
         static void LargeBlob()

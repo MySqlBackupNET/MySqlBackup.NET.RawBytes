@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace MySqlBackup.RawBytes
 {
@@ -18,6 +19,12 @@ namespace MySqlBackup.RawBytes
         public bool Routines { get; set; } = true;
         public bool Triggers { get; set; } = true;
         public bool Events { get; set; } = true;
+        /// <summary>
+        /// Exact names of the tables to export; null exports the whole schema. Unknown names and an empty list fail.
+        /// Only triggers of these tables are included, and a view only when it is named here too.
+        /// Routines and events do not belong to a table and still follow their own options.
+        /// </summary>
+        public ICollection<string> Tables { get; set; }
         public bool SplitRows { get; set; }
         /// <summary>Strict output byte limit per INSERT, including punctuation and newline. A single oversized row fails explicitly.</summary>
         public int MaxInsertBytes { get; set; } = 1024 * 1024;

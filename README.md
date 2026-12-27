@@ -79,7 +79,7 @@ using (var file = File.OpenRead("app.sql"))
     new RestoreEngine(connection).Restore(file);
 ```
 
-Use `BackupOptions` for schema/data selection, object selection, row layout, and `MaxInsertBytes`. Wrap the output in `GZipStream` for compression.
+Use `BackupOptions` for schema/data selection, object selection, row layout, and `MaxInsertBytes`. Set `Tables` to export only the named tables and their triggers; views are then included only if named. Wrap the output in `GZipStream` for compression.
 
 ## Build and test
 
