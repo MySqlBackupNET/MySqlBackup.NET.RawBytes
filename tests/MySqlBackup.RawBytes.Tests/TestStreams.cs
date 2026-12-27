@@ -7,8 +7,9 @@ namespace MySqlBackup.RawBytes.Tests
     {
         readonly Stream inner;
         readonly int max;
+        internal int Reads;
         internal ShortReadStream(Stream inner, int max) { this.inner = inner; this.max = max; }
-        public override int Read(byte[] b, int o, int n) { return inner.Read(b, o, Math.Min(n, max)); }
+        public override int Read(byte[] b, int o, int n) { Reads++; return inner.Read(b, o, Math.Min(n, max)); }
         public override bool CanRead => true;
         public override bool CanSeek => false;
         public override bool CanWrite => false;

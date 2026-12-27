@@ -15,6 +15,10 @@ namespace MySqlBackup.RawBytes
         internal int Length;
         internal byte Sequence;
         readonly byte[] header = new byte[4];
+        // Read-ahead: many small row packets per socket call. Bypassed for large payloads.
+        readonly byte[] ahead = new byte[256 * 1024];
+        int aheadStart, aheadEnd;
+        internal bool HasBufferedInput => aheadStart != aheadEnd;
         readonly int limit;
         internal PacketIO(Stream stream, int maxBytes) { Stream = stream; limit = maxBytes; }
 
@@ -56,12 +60,21 @@ namespace MySqlBackup.RawBytes
 
         void Exact(byte[] data, int offset, int count, CancellationToken token)
         {
-            while (count > 0)
+            while (true)
             {
+                int have = Math.Min(count, aheadEnd - aheadStart);
+                if (have > 0)
+                {
+                    System.Buffer.BlockCopy(ahead, aheadStart, data, offset, have);
+                    aheadStart += have; offset += have; count -= have;
+                }
+                if (count == 0) return;
                 token.ThrowIfCancellationRequested();
-                int n = Stream.Read(data, offset, count);
+                bool direct = count >= ahead.Length;
+                int n = direct ? Stream.Read(data, offset, count) : Stream.Read(ahead, 0, ahead.Length);
                 if (n == 0) throw new EndOfStreamException("MySQL connection closed during a packet.");
-                offset += n; count -= n;
+                if (direct) { offset += n; count -= n; }
+                else { aheadStart = 0; aheadEnd = n; }
             }
         }
     }
@@ -117,6 +130,8 @@ namespace MySqlBackup.RawBytes
         }
     }
 
+    // .NET Framework only accepts serializable values in Exception.Data, where cleanup errors are attached.
+    [Serializable]
     public sealed class MySqlServerException : IOException
     {
         public int Number { get; }

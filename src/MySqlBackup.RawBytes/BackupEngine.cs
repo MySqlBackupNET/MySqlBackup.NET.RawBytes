@@ -17,24 +17,27 @@ namespace MySqlBackup.RawBytes
         {
             SqlEncoding.Identifier(database);
             if (output == null || !output.CanWrite) throw new ArgumentException("Output must be writable.", nameof(output));
-            output = new BufferedSink(output);
+            var sink = new BufferedSink(output); output = sink;
             options = options ?? new BackupOptions();
             if (options.MaxInsertBytes < 64) throw new ArgumentOutOfRangeException(nameof(options.MaxInsertBytes));
             if (!Enum.IsDefined(typeof(BackupConsistency), options.Consistency)) throw new ArgumentOutOfRangeException(nameof(options.Consistency));
+            if (options.ParallelConnections < 1 || options.ParallelConnections > 64) throw new ArgumentOutOfRangeException(nameof(options.ParallelConnections));
+            if (options.ParallelConnections > 1 && options.OpenConnection == null) throw new ArgumentException("Parallel export requires BackupOptions.OpenConnection.", nameof(options));
             cancellationToken.ThrowIfCancellationRequested();
             if ((connection.ServerStatus & 1) != 0 || (connection.ServerStatus & 2) == 0)
                 throw new InvalidOperationException("Export requires an idle connection with autocommit enabled.");
             var saved = new SessionState(connection);
             bool transaction = false;
             Exception failure = null;
+            ParallelExporter parallel = null;
             try
             {
                 SessionState.Normalize(connection);
                 var schema = connection.Query("SELECT DEFAULT_CHARACTER_SET_NAME,DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME=" + SqlEncoding.Literal(database), cancellationToken);
                 if (schema.Rows.Count != 1) throw new InvalidOperationException("Database does not exist or is not visible: " + database);
                 string databaseDefaults = "ALTER DATABASE CHARACTER SET " + SqlEncoding.Identifier(schema.Text(0, 0)) + " COLLATE " + SqlEncoding.Identifier(schema.Text(0, 1)) + ";\n";
-                var tableInfo = connection.Query("SELECT TABLE_NAME,TABLE_TYPE,ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=" + SqlEncoding.Literal(database) + " ORDER BY TABLE_NAME", cancellationToken);
-                var tables = new List<string>(); var views = new List<string>();
+                var tableInfo = connection.Query("SELECT TABLE_NAME,TABLE_TYPE,ENGINE,DATA_LENGTH FROM information_schema.TABLES WHERE TABLE_SCHEMA=" + SqlEncoding.Literal(database) + " ORDER BY TABLE_NAME", cancellationToken);
+                var tables = new List<string>(); var sizes = new Dictionary<string, decimal>(); var views = new List<string>();
                 foreach (var row in tableInfo.Rows)
                 {
                     string name = Decode(row[0]), type = Decode(row[1]), engine = Decode(row[2]);
@@ -42,9 +45,15 @@ namespace MySqlBackup.RawBytes
                     if (type != "BASE TABLE") throw new NotSupportedException("Unsupported schema object type: " + type);
                     if (options.Data && options.Consistency == BackupConsistency.InnoDbSnapshot && engine != "InnoDB")
                         throw new NotSupportedException("Consistent snapshot requires InnoDB; table " + name + " uses " + engine + ". Quiesce writes and select BackupConsistency.None if appropriate.");
-                    tables.Add(name);
+                    tables.Add(name); sizes[name] = row[3] == null ? 0 : decimal.Parse(Decode(row[3]), System.Globalization.CultureInfo.InvariantCulture);
                 }
-                if (options.Data && options.Consistency == BackupConsistency.InnoDbSnapshot)
+                bool snapshot = options.Data && options.Consistency == BackupConsistency.InnoDbSnapshot;
+                if (options.Data && options.ParallelConnections > 1 && tables.Count > 1)
+                {
+                    parallel = new ParallelExporter(connection, options.OpenConnection, Math.Min(options.ParallelConnections, tables.Count), cancellationToken);
+                    if (snapshot) parallel.StartSnapshots(connection, database, tables, cancellationToken);
+                }
+                else if (snapshot)
                 {
                     connection.Execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ", cancellationToken);
                     connection.Execute("START TRANSACTION WITH CONSISTENT SNAPSHOT", cancellationToken); transaction = true;
@@ -69,9 +78,13 @@ namespace MySqlBackup.RawBytes
                         // Keep the server's DDL exactly; no ad-hoc charset/parenthesis scanner.
                         byte[] b = ddl.Rows[0][ddl.IndexOf("Create Table")]; output.Write(b, 0, b.Length); SqlEncoding.Text(output, ";\n");
                     }
-                    long rows = options.Data ? ExportRows(database, table, output, options, cancellationToken) : 0;
+                    if (parallel != null) continue; // Every definition precedes the interleaved rows.
+                    long rows = options.Data ? ExportRows(connection, database, table, sink, options, cancellationToken) : 0;
                     options.TableCompleted?.Invoke(table, rows);
                 }
+                // Largest tables first, so that one big table does not start last and run alone.
+                parallel?.Export(tables.OrderByDescending(t => sizes[t]),
+                    (c, table, target, token) => ExportRows(c, database, table, target, options, token), output, options.TableCompleted, cancellationToken);
                 if (transaction) { connection.Execute("ROLLBACK", cancellationToken); transaction = false; }
 
                 // Functions precede views which may refer to them. Routines are never split on body semicolons.
@@ -86,6 +99,7 @@ namespace MySqlBackup.RawBytes
             catch (Exception ex) { failure = ex; throw; }
             finally
             {
+                parallel?.Dispose();
                 try
                 {
                     if (transaction && connection.IsOpen) connection.Execute("ROLLBACK");
@@ -95,12 +109,12 @@ namespace MySqlBackup.RawBytes
             }
         }
 
-        long ExportRows(string database, string table, Stream output, BackupOptions options, CancellationToken token)
+        static long ExportRows(MySqlConnection connection, string database, string table, BufferedSink output, BackupOptions options, CancellationToken token)
         {
             string fqn = SqlEncoding.Identifier(database) + "." + SqlEncoding.Identifier(table);
             var metadata = connection.Query("SHOW FULL COLUMNS FROM " + fqn, token);
-            int nameIndex = metadata.IndexOf("Field"), extraIndex = metadata.IndexOf("Extra");
-            var names = new List<string>();
+            int nameIndex = metadata.IndexOf("Field"), extraIndex = metadata.IndexOf("Extra"), typeIndex = metadata.IndexOf("Type");
+            var names = new List<string>(); var projection = new List<string>();
             foreach (var row in metadata.Rows)
             {
                 string extra = Decode(row[extraIndex]) ?? "";
@@ -108,7 +122,12 @@ namespace MySqlBackup.RawBytes
                 if (extra.IndexOf("VIRTUAL GENERATED", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     extra.IndexOf("STORED GENERATED", StringComparison.OrdinalIgnoreCase) >= 0 ||
                     extra.IndexOf("PERSISTENT GENERATED", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                names.Add(SqlEncoding.Identifier(Decode(row[nameIndex])));
+                string name = SqlEncoding.Identifier(Decode(row[nameIndex]));
+                names.Add(name);
+                // The server prints FLOAT with only six significant digits. Widening to DOUBLE is exact
+                // and prints enough digits to restore the identical FLOAT.
+                bool isFloat = Decode(row[typeIndex]).StartsWith("float", StringComparison.OrdinalIgnoreCase);
+                projection.Add(isFloat ? name + "+0e0" : name);
             }
             string columnList = string.Join(",", names);
             byte[] prefix = SqlEncoding.Utf8.GetBytes("INSERT INTO " + SqlEncoding.Identifier(table) + " (" + columnList + ") VALUES ");
@@ -117,17 +136,30 @@ namespace MySqlBackup.RawBytes
             ValueKind[] kinds = null;
             long rows = 0, batch = 0;
             int batchRows = 0;
-            connection.QueryRows("SELECT " + (names.Count == 0 ? "1" : columnList) + " FROM " + fqn,
+            connection.QueryRows("SELECT " + (names.Count == 0 ? "1" : string.Join(",", projection)) + " FROM " + fqn,
                 cols => kinds = cols.Select(c => c.Kind).ToArray(),
                 (bytes, starts, lengths) =>
                 {
+                    // Fast path: when even the worst-case encoding fits this INSERT and the output
+                    // buffer, encode in one pass. Rows near a batch limit take the exact path below,
+                    // so batch boundaries (and output bytes) do not change.
+                    int last = lengths.Length - 1;
+                    long bound = 2L * (starts[last] + Math.Max(0, lengths[last])) + (long)names.Count * FastEncoding.Overhead + 8;
+                    if (names.Count != 0 && bound <= BufferedSink.Capacity && (batchRows == 0 ? prefix.Length : batch + 2) + bound + 2 <= options.MaxInsertBytes)
+                    {
+                        if (batchRows == 0) { output.Write(prefix, 0, prefix.Length); batch = prefix.Length; }
+                        int at = output.Reserve((int)bound);
+                        int end = EncodeRow(output.Array, at, bytes, starts, lengths, kinds, batchRows == 0 ? (byte)0 : (byte)(options.SplitRows ? (byte)10 : (byte)32), mysqlGeometry);
+                        output.Commit(end); batch += end - at; batchRows++; rows++;
+                        return;
+                    }
                     long rowSize = 2 + Math.Max(0, names.Count - 1);
                     for (int i = 0; i < names.Count; i++) rowSize += SqlEncoding.Size(bytes, starts[i], lengths[i], kinds[i], mysqlGeometry);
                     if (prefix.Length + rowSize + 2 > options.MaxInsertBytes)
                         throw new InvalidDataException("A row in " + table + " exceeds MaxInsertBytes after SQL encoding. Increase the limit and the restore server's max_allowed_packet.");
                     int separator = batchRows == 0 ? 0 : 2;
                     if (batchRows > 0 && batch + separator + rowSize + 2 > options.MaxInsertBytes)
-                    { output.WriteByte((byte)';'); output.WriteByte((byte)'\n'); batchRows = 0; }
+                    { output.EndStatement(); batchRows = 0; }
                     if (batchRows == 0) { output.Write(prefix, 0, prefix.Length); batch = prefix.Length; }
                     else { output.WriteByte((byte)','); output.WriteByte((byte)(options.SplitRows ? '\n' : ' ')); batch += 2; }
                     output.WriteByte((byte)'(');
@@ -139,8 +171,34 @@ namespace MySqlBackup.RawBytes
                     output.WriteByte((byte)')'); batch += rowSize; batchRows++; rows++;
                 }, token);
             if (connection.WarningCount != 0) throw new InvalidDataException("Reading table " + table + " produced server warnings; refusing a potentially lossy export.");
-            if (batchRows > 0) { output.WriteByte((byte)';'); output.WriteByte((byte)'\n'); }
+            if (batchRows > 0) output.EndStatement();
             return rows;
+        }
+
+        // The caller has reserved the worst-case size computed in ExportRows.
+        internal static unsafe int EncodeRow(byte[] target, int at, byte[] bytes, int[] starts, int[] lengths, ValueKind[] kinds, byte separator, bool mysqlGeometry)
+        {
+            fixed (byte* output = target) fixed (byte* input = bytes)
+            {
+                byte* d = output + at;
+                if (separator != 0) { *d++ = 44; *d++ = separator; }
+                *d++ = 40;
+                for (int i = 0; i < kinds.Length; i++)
+                {
+                    if (i != 0) *d++ = 44;
+                    int n = lengths[i]; byte* s = input + starts[i];
+                    if (n < 0) { d[0] = (byte)'N'; d[1] = (byte)'U'; d[2] = d[3] = (byte)'L'; d += 4; continue; }
+                    switch (kinds[i])
+                    {
+                        case ValueKind.Numeric: d = FastEncoding.Copy(s, n, d); break;
+                        case ValueKind.Text: d = FastEncoding.Text(s, n, d); break;
+                        case ValueKind.Binary: d = FastEncoding.Hex(s, n, d); break;
+                        default: d = FastEncoding.Geometry(s, n, d, mysqlGeometry); break;
+                    }
+                }
+                *d++ = 41;
+                return (int)(d - output);
+            }
         }
 
         sealed class SchemaObject

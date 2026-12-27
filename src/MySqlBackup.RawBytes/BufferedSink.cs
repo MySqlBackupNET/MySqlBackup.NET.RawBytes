@@ -7,9 +7,18 @@ namespace MySqlBackup.RawBytes
     internal sealed class BufferedSink : Stream
     {
         readonly Stream target;
-        readonly byte[] buffer = new byte[65536];
+        internal const int Capacity = 128 * 1024;
+        readonly byte[] buffer = new byte[Capacity];
         int count;
         internal BufferedSink(Stream target) { this.target = target; }
+        // Direct access for encoders: reserve worst-case space, write into Array, then Commit.
+        internal byte[] Array => buffer;
+        internal int Reserve(int size)
+        {
+            if (size > buffer.Length - count) Drain();
+            return count;
+        }
+        internal void Commit(int position) { count = position; }
         public override void WriteByte(byte value)
         { if (count == buffer.Length) Drain(); buffer[count++] = value; }
         public override void Write(byte[] data, int offset, int length)
@@ -21,6 +30,13 @@ namespace MySqlBackup.RawBytes
                 Buffer.BlockCopy(data, offset, buffer, count, take); count += take; offset += take; length -= take;
                 if (count == buffer.Length) Drain();
             }
+        }
+        // Set by the parallel exporter: called with everything up to a statement end already written to the target.
+        internal Action StatementEnded;
+        internal void EndStatement()
+        {
+            WriteByte((byte)';'); WriteByte((byte)'\n');
+            if (StatementEnded != null) { Drain(); StatementEnded(); }
         }
         void Drain() { if (count != 0) { target.Write(buffer, 0, count); count = 0; } }
         public override void Flush() { Drain(); target.Flush(); }

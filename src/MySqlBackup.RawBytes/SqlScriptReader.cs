@@ -29,6 +29,7 @@ namespace MySqlBackup.RawBytes
         int count;
         byte[] delimiter = { (byte)';' };
         bool lineStart = true;
+        bool[] stops = Stops((byte)';');
         internal SqlScriptReader(Stream stream, int maximum, SqlMode sqlMode, CancellationToken cancellationToken, int readBuffer = 65536)
         {
             if (maximum < 1) throw new ArgumentOutOfRangeException(nameof(maximum));
@@ -76,6 +77,12 @@ namespace MySqlBackup.RawBytes
                     if (!keep && count > 0) Append((byte)' ');
                     continue;
                 }
+                if (count > 0 && !lineStart)
+                {
+                    // Bulk-copy ordinary bytes; every byte with lexical meaning stops the run.
+                    int run = input.Plain(stops);
+                    if (run > 0) { Append(input.Data, input.Start, run); input.Skip(run); continue; }
+                }
                 input.Read();
                 if (White(b) && count == 0) { if (b == '\n') lineStart = true; continue; }
                 lineStart = b == '\n';
@@ -85,9 +92,14 @@ namespace MySqlBackup.RawBytes
                     int quote = b;
                     bool identifier = quote == '`' || quote == '"' && mode.AnsiQuotes;
                     bool closed = false;
-                    while ((b = input.Read()) >= 0)
+                    int escape = identifier || mode.NoBackslashEscapes ? quote : '\\';
+                    while (true)
                     {
-                        token.ThrowIfCancellationRequested(); Append((byte)b);
+                        token.ThrowIfCancellationRequested();
+                        int run = input.Until((byte)quote, (byte)escape);
+                        if (run > 0) { Append(input.Data, input.Start, run); input.Skip(run); continue; }
+                        if ((b = input.Read()) < 0) break;
+                        Append((byte)b);
                         if (b == '\\' && !identifier && !mode.NoBackslashEscapes)
                         {
                             b = input.Read();
@@ -112,6 +124,18 @@ namespace MySqlBackup.RawBytes
             while (count > 0 && White(statement[count - 1])) count--;
             if (count > 0) execute(statement, count);
             count = 0;
+        }
+        void Append(byte[] data, int offset, int n)
+        {
+            if (n > max - count) throw new InvalidDataException("SQL statement exceeds MaxStatementBytes.");
+            if (n > statement.Length - count) Array.Resize(ref statement, (int)Math.Min(max, Math.Max(count + (long)n, statement.Length * 2L)));
+            Buffer.BlockCopy(data, offset, statement, count, n); count += n;
+        }
+        static bool[] Stops(byte first)
+        {
+            var t = new bool[256];
+            foreach (char c in "'\"`#-/\n") t[c] = true;
+            t[first] = true; return t;
         }
         void Append(byte b)
         {
@@ -149,7 +173,7 @@ namespace MySqlBackup.RawBytes
             foreach (char c in value)
                 if (c <= 32 || c > 126 || c == '\'' || c == '"' || c == '`' || c == '\\')
                     throw new InvalidDataException("Invalid delimiter character.");
-            delimiter = Encoding.ASCII.GetBytes(value); lineStart = true;
+            delimiter = Encoding.ASCII.GetBytes(value); stops = Stops(delimiter[0]); lineStart = true;
         }
         static bool White(int b) { return b >= 0 && b <= 32; }
 
@@ -173,6 +197,38 @@ namespace MySqlBackup.RawBytes
                     if (n == 0) eof = true; else end += n;
                 }
                 return end - start > lookahead ? buffer[start + lookahead] : -1;
+            }
+            internal byte[] Data => buffer;
+            internal int Start => start;
+            internal void Skip(int n) { start += n; }
+            internal int Plain(bool[] stop)
+            {
+                byte[] b = buffer; int i = start, e = end;
+                while (i < e && !stop[b[i]]) i++;
+                return i - start;
+            }
+            // Bytes before the next quote/escape in the buffered window; 0 at a match or end of input.
+            internal unsafe int Until(byte x, byte y)
+            {
+                if (Peek(0) < 0) return 0;
+#if NET8_0_OR_GREATER
+                int n = buffer.AsSpan(start, end - start).IndexOfAny(x, y);
+                return n < 0 ? end - start : n;
+#else
+                const ulong Ones = 0x0101010101010101UL, High = 0x8080808080808080UL;
+                fixed (byte* p = buffer)
+                {
+                    byte* s = p + start, e = p + end;
+                    while (e - s >= 8)
+                    {
+                        ulong w = *(ulong*)s, q = w ^ (Ones * x), r = w ^ (Ones * y);
+                        if ((((q - Ones) & ~q | (r - Ones) & ~r) & High) != 0) break;
+                        s += 8;
+                    }
+                    while (s < e && *s != x && *s != y) s++;
+                    return (int)(s - p) - start;
+                }
+#endif
             }
             internal int Read() { int b = Peek(0); if (b >= 0) start++; return b; }
         }

@@ -21,6 +21,12 @@ namespace MySqlBackup.RawBytes.Tests
             suite.Add("live / consistent snapshot while another connection writes", Snapshot);
             suite.Add("live / reject nontransactional tables by default", NonTransactional);
             suite.Add("live / failure, warning, cancellation and connection recovery", Failures);
+            suite.Add("live / restore failures while an INSERT is in flight", InFlightFailures);
+            suite.Add("live / FLOAT values restore exactly", ExactFloats);
+            suite.Add("live / deprecation warnings do not stop restore", DeprecationWarnings);
+            suite.Add("live / parallel export restores identically", ParallelRoundTrip);
+            suite.Add("live / parallel export shares one snapshot under concurrent transfers", ParallelSnapshot);
+            suite.Add("live / parallel export failures release locks and connections", ParallelFailures);
             suite.Add("live / delimiter and SQL mode changes / multiple result sets", RestoreSyntax);
             suite.Add("live / exact maximum command packet boundary", ExactCommand);
             suite.Add("live / native and caching_sha2 password authentication", PasswordAuth);
@@ -262,6 +268,188 @@ namespace MySqlBackup.RawBytes.Tests
         }
         static void RestoreText(MySqlConnection c, string text)
         { using (var input = new MemoryStream(Encoding.UTF8.GetBytes(text))) new RestoreEngine(c).Restore(input); }
+        static BackupOptions Parallel(Fixture f, int connections, int maxInsert = 1024 * 1024)
+        { return new BackupOptions { ParallelConnections = connections, OpenConnection = f.OpenSource, MaxInsertBytes = maxInsert }; }
+        static List<string> Statements(MemoryStream dump)
+        {
+            var result = new List<string>(); dump.Position = 0;
+            new SqlScriptReader(dump, 64 * 1024 * 1024, new SqlMode(), default(CancellationToken)).Read((b, n) => result.Add(Convert.ToBase64String(b, 0, n)));
+            dump.Position = 0; return result;
+        }
+        static void ParallelRoundTrip()
+        {
+            using (var f = new Fixture()) using (var a = f.OpenSource()) using (var b = f.OpenTarget())
+            {
+                // Many blocks per table, so that statements really interleave and buffers are recycled.
+                foreach (string t in new[] { "big1", "big2" })
+                {
+                    a.Execute("CREATE TABLE " + t + "(id INT PRIMARY KEY, txt VARCHAR(400)) ENGINE=InnoDB");
+                    a.Execute("SET SESSION cte_max_recursion_depth=100000");
+                    a.Execute("INSERT INTO " + t + " WITH RECURSIVE s AS (SELECT 1 n UNION ALL SELECT n+1 FROM s WHERE n<20000) SELECT n,REPEAT(CONCAT('it''s ',n,'\\n'),20) FROM s");
+                }
+                string before = Session(a);
+                foreach (int max in new[] { 220000, 1024 * 1024 })
+                {
+                    var serial = Statements(Dump(a, f.Source, new BackupOptions { MaxInsertBytes = max }));
+                    foreach (int connections in new[] { 2, 4, 16 })
+                    {
+                        var completed = new Dictionary<string, long>(); int thread = Thread.CurrentThread.ManagedThreadId;
+                        var options = Parallel(f, connections, max);
+                        options.TableCompleted = (t, n) => { Check.Equal(thread, Thread.CurrentThread.ManagedThreadId); completed.Add(t, n); };
+                        var statements = Statements(Dump(a, f.Source, options));
+                        Check.Equal(serial.Count, statements.Count);
+                        Check.True(serial.OrderBy(x => x, StringComparer.Ordinal).SequenceEqual(statements.OrderBy(x => x, StringComparer.Ordinal)), "Parallel export changed a statement.");
+                        Check.Equal(20000L, completed["big1"]); Check.Equal(0L, completed["empty_table"]); Check.Equal(7, completed.Count);
+                    }
+                }
+                Check.Equal(before, Session(a));
+                using (var dump = Dump(a, f.Source, Parallel(f, 4))) new RestoreEngine(b).Restore(dump);
+                foreach (string t in new[] { "big1", "big2" }) Check.Bytes(Hash(a, "SELECT * FROM " + t + " ORDER BY id"), Hash(b, "SELECT * FROM " + t + " ORDER BY id"));
+                Compare(f);
+            }
+        }
+        static void ParallelSnapshot()
+        {
+            using (var f = new Fixture(false)) using (var a = f.OpenSource()) using (var b = f.OpenTarget())
+            {
+                foreach (string t in new[] { "acct_a", "acct_b", "acct_c" })
+                { a.Execute("CREATE TABLE " + t + "(id INT PRIMARY KEY, v INT NOT NULL) ENGINE=InnoDB"); a.Execute("INSERT INTO " + t + " VALUES(1,1000000)"); }
+                bool stop = false; int commits = 0; Exception writerFailure = null;
+                var writer = new Thread(() =>
+                {
+                    try
+                    {
+                        using (var w = f.OpenSource())
+                            while (!Volatile.Read(ref stop))
+                            {
+                                w.Execute("START TRANSACTION"); w.Execute("UPDATE acct_a SET v=v-1");
+                                w.Execute("UPDATE acct_c SET v=v+1"); w.Execute("COMMIT"); Interlocked.Increment(ref commits);
+                            }
+                    }
+                    catch (Exception ex) { writerFailure = ex; }
+                });
+                writer.Start();
+                try
+                {
+                    var seen = new HashSet<string>();
+                    for (int i = 0; i < 40; i++)
+                    {
+                        using (var dump = Dump(a, f.Source, Parallel(f, 3))) new RestoreEngine(b).Restore(dump);
+                        Check.Equal("2000000", b.Query("SELECT (SELECT v FROM acct_a)+(SELECT v FROM acct_c)").Text(0, 0));
+                        seen.Add(b.Query("SELECT v FROM acct_a").Text(0, 0));
+                    }
+                    Check.True(seen.Count > 10, "The writer did not commit during the exports.");
+                }
+                finally { Volatile.Write(ref stop, true); writer.Join(); }
+                if (writerFailure != null) throw writerFailure;
+            }
+        }
+        static void ParallelFailures()
+        {
+            using (var f = new Fixture()) using (var a = f.OpenSource())
+            {
+                string before = Session(a);
+                Func<string> threads = () => f.Admin.Query("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE DB=" + SqlEncoding.Literal(f.Source)).Text(0, 0);
+                Action recovered = () =>
+                {
+                    Check.True(a.IsOpen); Check.Equal(before, Session(a));
+                    for (int i = 0; threads() != "1" && i < 100; i++) Thread.Sleep(50);
+                    Check.Equal("1", threads());
+                    using (var w = f.OpenSource()) w.Execute("UPDATE edge SET n=n"); // No lock left behind.
+                    for (int i = 0; threads() != "1" && i < 100; i++) Thread.Sleep(50);
+                };
+                Check.Throws<ArgumentException>(() => new BackupEngine(a).Export(f.Source, Stream.Null, new BackupOptions { ParallelConnections = 2 }));
+                Check.Throws<ArgumentOutOfRangeException>(() => new BackupEngine(a).Export(f.Source, Stream.Null, Parallel(f, 0)));
+                recovered();
+                Check.Throws<InvalidOperationException>(() => new BackupEngine(a).Export(f.Source, Stream.Null, new BackupOptions { ParallelConnections = 2, OpenConnection = () => a }));
+                Check.True(a.IsOpen); recovered();
+                // Output fails on the writer; a row fails on a worker.
+                var output = new NonSeekingOutput { FailAfter = 100000 };
+                Check.Throws<IOException>(() => new BackupEngine(a).Export(f.Source, output, Parallel(f, 3))); Check.True(!output.WasDisposed); recovered();
+                Check.True(Check.Throws<InvalidDataException>(() => new BackupEngine(a).Export(f.Source, Stream.Null, Parallel(f, 3, 1000))).Message.Contains("MaxInsertBytes")); recovered();
+                // Cancellation from a callback while other workers are active.
+                using (var cancel = new CancellationTokenSource())
+                {
+                    var options = Parallel(f, 2); options.TableCompleted = (t, n) => cancel.Cancel();
+                    Check.Throws<OperationCanceledException>(() => new BackupEngine(a).Export(f.Source, Stream.Null, options, cancel.Token));
+                }
+                recovered();
+                // A long write transaction must not hang the export or keep blocking other writers.
+                int wait = ParallelExporter.LockWaitSeconds; ParallelExporter.LockWaitSeconds = 1;
+                try
+                {
+                    using (var w = f.OpenSource())
+                    {
+                        w.Execute("START TRANSACTION"); w.Execute("UPDATE edge SET n=1 WHERE id=1");
+                        Check.Equal(1205, Check.Throws<MySqlServerException>(() => new BackupEngine(a).Export(f.Source, Stream.Null, Parallel(f, 2))).Number);
+                        w.Execute("ROLLBACK");
+                    }
+                }
+                finally { ParallelExporter.LockWaitSeconds = wait; }
+                recovered(); new BackupEngine(a).Export(f.Source, Stream.Null, Parallel(f, 2)); recovered();
+            }
+        }
+        static void ExactFloats()
+        {
+            using (var f = new Fixture(false)) using (var a = f.OpenSource()) using (var b = f.OpenTarget())
+            {
+                a.Execute("SET sql_mode=''");
+                a.Execute("CREATE TABLE t(id INT PRIMARY KEY, v FLOAT, u FLOAT UNSIGNED, md FLOAT(7,4), " + Id("odd`f") + " FLOAT, d DOUBLE, twice FLOAT AS (v*2) STORED) ENGINE=InnoDB");
+                var sql = new StringBuilder("INSERT INTO t(id,v,u,md," + Id("odd`f") + ",d) VALUES (1,1/3e0,16777216,999.9999,3.4028234663852886e38,0.1),(2,NULL,NULL,NULL,NULL,NULL),(3,1.401298464324817e-45,0,-0.0001,-0.1,1e300)");
+                var random = new Random(754);
+                for (int i = 4; i < 5000; i++)
+                {
+                    float value; do value = BitConverter.ToSingle(BitConverter.GetBytes(random.Next(int.MinValue, int.MaxValue)), 0); while (float.IsNaN(value) || float.IsInfinity(value) || Math.Abs(value) > 1e38f);
+                    string text = ((double)value).ToString("G17", System.Globalization.CultureInfo.InvariantCulture);
+                    sql.Append(",(" + i + "," + text + "," + text.TrimStart('-') + "," + (i / 7.0).ToString("G17", System.Globalization.CultureInfo.InvariantCulture) + "," + text + "," + text + ")");
+                }
+                a.Execute(sql.ToString());
+                using (var dump = Dump(a, f.Source)) new RestoreEngine(b).Restore(dump);
+                // Plain SELECT rounds FLOAT to six digits and would hide the loss; widen to DOUBLE to compare.
+                string query = "SELECT id,v+0e0,u+0e0,md+0e0," + Id("odd`f") + "+0e0,d,twice+0e0 FROM t ORDER BY id";
+                Check.Equal("4999", b.Query("SELECT COUNT(*) FROM t").Text(0, 0));
+                Check.Bytes(Hash(a, query), Hash(b, query));
+                Check.Equal(a.Query("CHECKSUM TABLE t").Text(0, 1), b.Query("CHECKSUM TABLE t").Text(0, 1));
+            }
+        }
+        static void DeprecationWarnings()
+        {
+            using (var f = new Fixture(false)) using (var a = f.OpenSource()) using (var b = f.OpenTarget())
+            {
+                a.Execute("ALTER DATABASE CHARACTER SET utf8mb3 COLLATE utf8mb3_general_ci");
+                a.Execute("CREATE TABLE t(id INT PRIMARY KEY, flag TINYINT(1), z INT(5) ZEROFILL, md FLOAT(7,4), ud DECIMAL(5,2) UNSIGNED, txt VARCHAR(20) COLLATE utf8mb3_unicode_ci) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3");
+                a.Execute("INSERT INTO t VALUES (1,1,42,1.5,2.25,'abc')");
+                using (var dump = Dump(a, f.Source)) new RestoreEngine(b).Restore(dump);
+                Check.Bytes(Hash(a, "SELECT * FROM t"), Hash(b, "SELECT * FROM t"));
+                // Real data problems still fail, including alongside a tolerated deprecation.
+                var error = Check.Throws<InvalidDataException>(() => RestoreText(b, "SET sql_mode=''; INSERT INTO t(id,flag) VALUES (2,999);"));
+                Check.True(error.Message.Contains("1264"), error.Message);
+                error = Check.Throws<InvalidDataException>(() => RestoreText(b, "SET sql_mode=''; CREATE TABLE mixed(flag TINYINT(1)) SELECT 999 AS flag;"));
+                Check.True(error.Message.Contains("1264"), error.Message);
+                // Warnings beyond max_error_count cannot be inspected, so they are not assumed harmless.
+                Check.Throws<InvalidDataException>(() => RestoreText(b, "SET sql_mode='',max_error_count=1; CREATE TABLE hidden(a TINYINT(1), b TINYINT(1)) SELECT 1 AS a, 999 AS b;"));
+                Check.True(b.IsOpen);
+            }
+        }
+        static void InFlightFailures()
+        {
+            using (var f = new Fixture(false)) using (var c = f.OpenTarget())
+            {
+                c.Execute("CREATE TABLE t(id INT PRIMARY KEY) ENGINE=InnoDB");
+                // The scanner fails after the INSERT was sent: its response must still be drained.
+                Check.Throws<InvalidDataException>(() => RestoreText(c, "INSERT INTO t VALUES (1); SELECT 'unterminated"));
+                Check.True(c.IsOpen); Check.Equal("1", c.Query("SELECT COUNT(*) FROM t").Text(0, 0));
+                // Both the server and the scanner fail: the server error is kept as detail.
+                var both = Check.Throws<InvalidDataException>(() => RestoreText(c, "INSERT INTO t VALUES (1); SELECT 'unterminated"));
+                Check.True(both.Data["PendingStatementError"] is MySqlServerException); Check.True(c.IsOpen);
+                // A failed INSERT stops the restore before the already-scanned next statement is sent.
+                Check.Equal(1062, Check.Throws<MySqlServerException>(() => RestoreText(c, "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2);")).Number);
+                Check.Equal("1", c.Query("SELECT COUNT(*) FROM t").Text(0, 0));
+                // A failing final INSERT has no successor and must still be reported.
+                Check.Throws<MySqlServerException>(() => RestoreText(c, "INSERT INTO t VALUES (3); INSERT INTO t VALUES (3)"));
+                Check.True(c.IsOpen); Check.Equal("2", c.Query("SELECT COUNT(*) FROM t").Text(0, 0));
+            }
+        }
         static void RestoreSyntax()
         {
             using (var f = new Fixture(false)) using (var c = f.OpenTarget())
